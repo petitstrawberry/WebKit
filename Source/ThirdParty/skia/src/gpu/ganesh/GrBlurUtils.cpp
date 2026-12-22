@@ -733,7 +733,8 @@ static void make_blurred_rrect_key(skgpu::UniqueKey* key,
     static const skgpu::UniqueKey::Domain kDomain = skgpu::UniqueKey::GenerateDomain();
 
     skgpu::UniqueKey::Builder builder(key, kDomain, 9, "RoundRect Blur Mask");
-    builder[0] = SkScalarCeilToInt(xformedSigma - 1 / 6.0f);
+    // The mask is blurred by exactly this sigma: shapes may only share it if theirs is the same.
+    builder[0] = SkFloat2Bits(xformedSigma);
 
     int index = 1;
     // TODO: this is overkill for _simple_ circular rrects
