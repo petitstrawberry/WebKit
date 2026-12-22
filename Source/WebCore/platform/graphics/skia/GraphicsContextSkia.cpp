@@ -31,6 +31,7 @@
 #include "ColorSpaceSkia.h"
 #include "FloatRect.h"
 #include "FloatRoundedRect.h"
+#include "FontPlatformData.h"
 #include "FontRenderOptions.h"
 #if !PLATFORM(SCARLET)
 #include "GLContext.h"
@@ -51,8 +52,10 @@
 #include <cmath>
 #include <ranges>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+#include <skia/core/SkBlurTypes.h>
 #include <skia/core/SkColorFilter.h>
 #include <skia/core/SkImage.h>
+#include <skia/core/SkMaskFilter.h>
 #include <skia/core/SkPathBuilder.h>
 #include <skia/core/SkPathEffect.h>
 #include <skia/core/SkPathTypes.h>
@@ -61,6 +64,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkRRect.h>
 #include <skia/core/SkRegion.h>
 #include <skia/core/SkSurface.h>
+#include <skia/core/SkTextBlob.h>
 #include <skia/core/SkTileMode.h>
 #include <skia/effects/SkImageFilters.h>
 #include <skia/gpu/ganesh/SkSurfaceGanesh.h>
@@ -545,10 +549,10 @@ void GraphicsContextSkia::strokePath(const Path& path)
     drawSkiaPath(*path.platformPath(), strokePaint);
 }
 
-sk_sp<SkImageFilter> GraphicsContextSkia::createDropShadowFilterIfNeeded(ShadowStyle shadowStyle) const
+auto GraphicsContextSkia::computeDropShadow(ShadowStyle shadowStyle) const -> std::optional<SkiaDropShadow>
 {
     if (!hasDropShadow())
-        return nullptr;
+        return std::nullopt;
 
     const auto& shadow = dropShadow();
     ASSERT(shadow);
@@ -557,47 +561,128 @@ sk_sp<SkImageFilter> GraphicsContextSkia::createDropShadowFilterIfNeeded(ShadowS
     const auto& shadowColor = shadow->color;
 
     if (!shadowColor.isVisible() || (!offset.width() && !offset.height() && !shadow->radius))
-        return nullptr;
+        return std::nullopt;
 
-    const auto& state = this->state();
-    auto sigma = shadow->radius / 2.0;
+    SkScalar sigma = shadow->radius / 2.0;
     auto [skShadowColor, skShadowColorSpace] = skColor4fAndColorSpaceForColor(shadowColor);
+    SkiaDropShadow result { { offset.width(), offset.height() }, sigma, skShadowColor, WTF::move(skShadowColorSpace) };
 
-    if (shadowStyle == ShadowStyle::Inset) {
-        auto dropShadow = SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, SK_ColorBLACK, nullptr);
-        return SkImageFilters::ColorFilter(SkColorFilters::Blend(skShadowColor, skShadowColorSpace, SkBlendMode::kSrcIn), dropShadow);
-    }
-
-    RELEASE_ASSERT(shadowStyle == ShadowStyle::Outset);
-
-    if (!state.shadowsIgnoreTransforms())
-        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
+    if (shadowStyle == ShadowStyle::Inset || !state().shadowsIgnoreTransforms())
+        return result;
 
     // Fast path: identity CTM doesn't need the transform compensation
     AffineTransform ctm = getCTM(GraphicsContext::IncludeDeviceScale::PossiblyIncludeDeviceScale);
     if (ctm.isIdentity())
-        return SkImageFilters::DropShadowOnly(offset.width(), offset.height(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
+        return result;
 
     // Ignoring the CTM is practically equal as applying the inverse of
     // the CTM when post-processing the drop shadow.
     if (const std::optional<SkMatrix>& inverse = ctm.inverse()) {
         SkPoint3 p = inverse->mapHomogeneousPoint(SkPoint3::Make(offset.width(), offset.height(), 0));
-        sigma = inverse->mapRadius(sigma);
-        return SkImageFilters::DropShadowOnly(p.x(), p.y(), sigma, sigma, skShadowColor, skShadowColorSpace, nullptr);
+        result.offset = { p.x(), p.y() };
+        result.sigma = inverse->mapRadius(sigma);
+        return result;
     }
 
-    return nullptr;
+    return std::nullopt;
 }
 
-bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, NOESCAPE const Function<void(const SkPaint&)>& drawFunction)
+sk_sp<SkImageFilter> GraphicsContextSkia::createDropShadowFilterIfNeeded(ShadowStyle shadowStyle) const
 {
-    auto shadow = createDropShadowFilterIfNeeded(ShadowStyle::Outset);
+    auto shadow = computeDropShadow(shadowStyle);
+    if (!shadow)
+        return nullptr;
+
+    if (shadowStyle == ShadowStyle::Inset) {
+        auto dropShadow = SkImageFilters::DropShadowOnly(shadow->offset.x(), shadow->offset.y(), shadow->sigma, shadow->sigma, SK_ColorBLACK, nullptr);
+        return SkImageFilters::ColorFilter(SkColorFilters::Blend(shadow->color, shadow->colorSpace, SkBlendMode::kSrcIn), dropShadow);
+    }
+
+    RELEASE_ASSERT(shadowStyle == ShadowStyle::Outset);
+    return SkImageFilters::DropShadowOnly(shadow->offset.x(), shadow->offset.y(), shadow->sigma, shadow->sigma, shadow->color, shadow->colorSpace, nullptr);
+}
+
+std::optional<std::pair<SkPaint, SkPoint>> GraphicsContextSkia::blurredCoverageShadow(const SkPaint& paint, SkScalar maximumDeviceSigma) const
+{
+    // The shadow of a uniformly colored shape is its blurred coverage in the
+    // shadow color. An image filter renders and blurs an offscreen layer for
+    // every shape, whereas the GPU backend draws a blurred rectangle, circle
+    // or rounded rectangle at once, from a small mask that similar shapes share.
+    // It keeps the blurred masks of glyphs in its atlas.
+    if (paint.getShader() || !paint.isSrcOver() || paint.getStyle() != SkPaint::kFill_Style)
+        return std::nullopt;
+
+    auto shadow = computeDropShadow(ShadowStyle::Outset);
+    if (!shadow)
+        return std::nullopt;
+
+    if (shadow->sigma > 0) {
+        // Such a mask is blurred by one device-space sigma, up to a limit. An
+        // image filter scales each axis on its own.
+        const auto ctm = m_canvas.getTotalMatrix();
+        if ((!state().shadowsIgnoreTransforms() && !ctm.isSimilarity()) || ctm.mapRadius(shadow->sigma) > maximumDeviceSigma)
+            return std::nullopt;
+    }
+
+    auto color = shadow->color;
+    color.fA *= paint.getAlphaf();
+    SkPaint shadowPaint(paint);
+    shadowPaint.setColor(color, shadow->colorSpace.get());
+    // This is null, for a sharp shadow, when there is nothing to blur.
+    shadowPaint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, shadow->sigma));
+    return { { WTF::move(shadowPaint), shadow->offset } };
+}
+
+bool GraphicsContextSkia::drawOutsetShadowAsBlurredShape(const SkRRect& shape, const SkPaint& paint)
+{
+    // Ganesh computes the blur of rectangles and circles, up to a sigma of 128.
+    // Otherwise, and on raster surfaces, Skia blurs no more of a shape than 128
+    // pixels around the clip, and a blur reaches three sigma far.
+    const auto ctm = m_canvas.getTotalMatrix();
+    bool isComputed = m_renderingMode == RenderingMode::Accelerated
+        && ((shape.isRect() && ctm.preservesRightAngles())
+            || (shape.isOval() && shape.width() == shape.height() && ctm.isSimilarity()));
+    auto shadow = blurredCoverageShadow(paint, isComputed ? 128 : 42);
+    if (!shadow)
+        return false;
+    m_canvas.drawRRect(shape.makeOffset(shadow->second.x(), shadow->second.y()), shadow->first);
+    return true;
+}
+
+bool GraphicsContextSkia::drawOutsetShadowAsBlurredText(const SkTextBlob& blob, SkScalar x, SkScalar y, const SkPaint& paint)
+{
+    // Every glyph is blurred with a margin of three sigma in the atlas.
+    auto shadow = blurredCoverageShadow(paint, 16);
     if (!shadow)
         return false;
 
-    paint.setImageFilter(shadow);
-    drawFunction(paint);
-    paint.setImageFilter(nullptr);
+    // Glyphs are drawn one by one: where they overlap, a sharp translucent
+    // shadow would be visibly darker. With a blur, that is only noticeable
+    // where letters are set on top of each other.
+    if (!shadow->first.getMaskFilter() && shadow->first.getAlphaf() < 1)
+        return false;
+
+    // Color glyphs ignore the color of the paint, and would shine through.
+    SkTextBlob::Iter runs(blob);
+    for (SkTextBlob::Iter::Run run; runs.next(&run);) {
+        if (!run.fTypeface || FontPlatformData::skiaTypefaceHasAnySupportedColorTable(*run.fTypeface))
+            return false;
+    }
+    m_canvas.drawTextBlob(&blob, x + shadow->second.x(), y + shadow->second.y(), shadow->first);
+    return true;
+}
+
+bool GraphicsContextSkia::drawOutsetShadow(SkPaint& paint, NOESCAPE const Function<void(const SkPaint&)>& drawFunction, NOESCAPE const Function<bool(const SkPaint&)>& drawBlurredCoverage)
+{
+    if (!drawBlurredCoverage || !drawBlurredCoverage(paint)) {
+        auto shadow = createDropShadowFilterIfNeeded(ShadowStyle::Outset);
+        if (!shadow)
+            return false;
+
+        paint.setImageFilter(shadow);
+        drawFunction(paint);
+        paint.setImageFilter(nullptr);
+    }
 
     auto reversed = m_skiaStateStack | std::views::reverse;
     auto it = std::ranges::find(reversed, true, &SkiaState::isLayer);
@@ -686,6 +771,8 @@ void GraphicsContextSkia::drawSkiaRect(const SkRect& boundaries, SkPaint& paint)
     if (hasDropShadow()) {
         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
             m_canvas.drawRect(boundaries, paint);
+        }, [&](const SkPaint& paint) {
+            return drawOutsetShadowAsBlurredShape(SkRRect::MakeRect(boundaries.makeSorted()), paint);
         });
     }
     m_canvas.drawRect(boundaries, paint);
@@ -1126,8 +1213,11 @@ void GraphicsContextSkia::fillRoundedRectImpl(const FloatRoundedRect& rect, cons
     paint.setColor(SkColor(color));
     bool inExtraTransparencyLayer = false;
     if (hasDropShadow()) {
+        SkRRect shape = rect;
         inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
-            m_canvas.drawRRect(rect, paint);
+            m_canvas.drawRRect(shape, paint);
+        }, [&](const SkPaint& paint) {
+            return drawOutsetShadowAsBlurredShape(shape, paint);
         });
     }
     m_canvas.drawRRect(rect, paint);
@@ -1401,6 +1491,8 @@ void GraphicsContextSkia::drawSkiaText(const sk_sp<SkTextBlob>& blob, SkScalar x
         if (hasDropShadow()) {
             inExtraTransparencyLayer = drawOutsetShadow(paint, [&](const SkPaint& paint) {
                 m_canvas.drawTextBlob(blob, x, y, paint);
+            }, [&](const SkPaint& paint) {
+                return drawOutsetShadowAsBlurredText(*blob, x, y, paint);
             });
         }
         m_canvas.drawTextBlob(blob, x, y, paint);

@@ -239,7 +239,11 @@ void RunLoop::run()
 
 void RunLoop::setWakeUpCallback(WTF::Function<void()>&& function)
 {
-    RunLoop::currentSingleton().m_wakeUpCallback = WTF::move(function);
+    // Other threads call it with the lock held. The previous one is destroyed
+    // once the lock is released.
+    auto& runLoop = RunLoop::currentSingleton();
+    Locker locker { runLoop.m_loopLock };
+    std::swap(runLoop.m_wakeUpCallback, function);
 }
 
 // RunLoop operations are thread-safe. These operations can be called from outside of the RunLoop's thread.

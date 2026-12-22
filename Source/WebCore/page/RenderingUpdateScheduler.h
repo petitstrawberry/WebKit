@@ -27,6 +27,7 @@
 
 #include "AnimationFrameRate.h"
 #include "DisplayRefreshMonitorClient.h"
+#include <wtf/MonotonicTime.h>
 #include <wtf/Seconds.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/WeakRef.h>
@@ -61,12 +62,18 @@ private:
 
     bool NODELETE isScheduled() const;
     void startTimer(Seconds);
+#if PLATFORM(SCARLET)
+    Seconds delayUntilNextDeadline(Seconds interval);
+#endif
     void clearScheduled();
 
     void triggerRenderingUpdate();
 
     WeakRef<Page> m_page;
     std::unique_ptr<Timer> m_refreshTimer;
+#if PLATFORM(SCARLET)
+    MonotonicTime m_deadline;
+#endif
     unsigned m_rescheduledRenderingUpdateCount { 0 };
     bool m_useTimer { false };
 };

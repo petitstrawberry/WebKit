@@ -146,8 +146,19 @@ private:
     void restoreLayer();
 
     enum class ShadowStyle : uint8_t { Outset, Inset };
+    struct SkiaDropShadow {
+        SkPoint offset;
+        SkScalar sigma { 0 };
+        SkColor4f color;
+        sk_sp<SkColorSpace> colorSpace;
+    };
+    std::optional<SkiaDropShadow> computeDropShadow(ShadowStyle) const;
     sk_sp<SkImageFilter> createDropShadowFilterIfNeeded(ShadowStyle) const;
-    bool drawOutsetShadow(SkPaint&, NOESCAPE const Function<void(const SkPaint&)>&);
+    // The second function draws only the shadow, or returns false if it cannot.
+    bool drawOutsetShadow(SkPaint&, NOESCAPE const Function<void(const SkPaint&)>&, NOESCAPE const Function<bool(const SkPaint&)>& = { });
+    std::optional<std::pair<SkPaint, SkPoint>> blurredCoverageShadow(const SkPaint&, SkScalar maximumDeviceSigma) const;
+    bool drawOutsetShadowAsBlurredShape(const SkRRect&, const SkPaint&);
+    bool drawOutsetShadowAsBlurredText(const SkTextBlob&, SkScalar x, SkScalar y, const SkPaint&);
 
     void pushSkiaState();
     void popSkiaState();

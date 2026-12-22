@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <atomic>
+#include <map>
 
 namespace WebCore {
 struct Dispatch {
@@ -44,33 +45,80 @@ struct Dispatch {
     { return reinterpret_cast<T>(deviceProc(device, name)); }
 };
 
-// A small coherent allocator for the native ICD's unified memory. Ganesh itself
-// pools its vertex/uniform/staging buffers. Unsupported properties fail instead
-// of claiming protected/lazy or noncoherent allocations were honored.
+// A coherent allocator for the native ICD's unified memory. Small buffers and
+// images are carved out of shared blocks: every VkDeviceMemory is a host
+// resource behind the ICD, and one allocation per Ganesh resource both costs a
+// host round trip and soon exhausts maxMemoryAllocationCount (Ganesh then fails
+// with VK_ERROR_TOO_MANY_OBJECTS and drops whole frames). Buffers and images use
+// separate blocks, so bufferImageGranularity never applies. Unsupported
+// properties fail instead of claiming protected/lazy or noncoherent allocations
+// were honored.
 class Allocator final : public skgpu::VulkanMemoryAllocator {
-    struct Allocation { skgpu::VulkanAlloc info; void* mapped { }; bool persistentlyMapped { false }; };
+    static constexpr VkDeviceSize blockSize = 8 * 1024 * 1024;
+    static constexpr VkDeviceSize subAllocationLimit = 1024 * 1024;
+    enum Kind : uint8_t { BufferKind, ImageKind, KindCount };
+    struct Block {
+        VkDeviceMemory memory { };
+        void* mapped { };
+        VkDeviceSize used { };
+        std::map<VkDeviceSize, VkDeviceSize> free; // offset -> size
+    };
+    struct Allocation {
+        skgpu::VulkanAlloc info;
+        void* mapped { };
+        bool persistentlyMapped { false };
+        Block* block { }; // null: dedicated VkDeviceMemory
+        uint32_t type { };
+        Kind kind { BufferKind };
+    };
 public:
     Allocator(Dispatch dispatch, VkPhysicalDevice physical) : m_dispatch(dispatch)
     { dispatch.instanceFunction<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(physical, &m_properties); }
+    ~Allocator() override
+    {
+        for (auto& pools : m_pools) {
+            for (auto& pool : pools) {
+                for (auto& block : pool)
+                    releaseBlock(*block);
+            }
+        }
+    }
     VkResult allocateImageMemory(VkImage image, uint32_t flags, skgpu::VulkanBackendMemory* memory) override
     {
         VkMemoryRequirements requirements { };
         m_dispatch.deviceFunction<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(m_dispatch.device, image, &requirements);
-        return allocate(requirements, 0, flags, memory);
+        return allocate(requirements, 0, flags, memory, ImageKind, false);
+    }
+    // Storage exported to another process must own its VkDeviceMemory.
+    VkResult allocateDedicatedImageMemory(VkImage image, skgpu::VulkanBackendMemory* memory)
+    {
+        VkMemoryRequirements requirements { };
+        m_dispatch.deviceFunction<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(m_dispatch.device, image, &requirements);
+        return allocate(requirements, 0, 0, memory, ImageKind, true);
     }
     VkResult allocateBufferMemory(VkBuffer buffer, BufferUsage usage, uint32_t flags, skgpu::VulkanBackendMemory* memory) override
     {
         VkMemoryRequirements requirements { };
         m_dispatch.deviceFunction<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(m_dispatch.device, buffer, &requirements);
         auto required = usage == BufferUsage::kGpuOnly ? 0u : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        return allocate(requirements, required, flags, memory);
+        return allocate(requirements, required, flags, memory, BufferKind, false);
     }
     void getAllocInfo(const skgpu::VulkanBackendMemory& memory, skgpu::VulkanAlloc* info) const override
     { *info = reinterpret_cast<Allocation*>(memory)->info; }
     VkResult mapMemory(const skgpu::VulkanBackendMemory& memory, void** pointer) override
     {
+        std::lock_guard lock(m_lock);
         auto& allocation = *reinterpret_cast<Allocation*>(memory);
         if (!(allocation.info.fFlags & skgpu::VulkanAlloc::kMappable_Flag)) return VK_ERROR_MEMORY_MAP_FAILED;
+        if (auto* block = allocation.block) {
+            // A block stays mapped for its lifetime; its ranges are coherent.
+            if (!block->mapped) {
+                auto result = m_dispatch.deviceFunction<PFN_vkMapMemory>("vkMapMemory")(m_dispatch.device, block->memory, 0, VK_WHOLE_SIZE, 0, &block->mapped);
+                if (result != VK_SUCCESS) { block->mapped = nullptr; return result; }
+            }
+            *pointer = static_cast<uint8_t*>(block->mapped) + allocation.info.fOffset;
+            return VK_SUCCESS;
+        }
         if (!allocation.mapped) {
             auto result = m_dispatch.deviceFunction<PFN_vkMapMemory>("vkMapMemory")(m_dispatch.device, allocation.info.fMemory, 0, VK_WHOLE_SIZE, 0, &allocation.mapped);
             if (result != VK_SUCCESS) return result;
@@ -80,50 +128,166 @@ public:
     }
     void unmapMemory(const skgpu::VulkanBackendMemory& memory) override
     {
-        auto& allocation = *reinterpret_cast<Allocation*>(memory);
+        std::lock_guard lock(m_lock);
+        unmapLocked(*reinterpret_cast<Allocation*>(memory));
+    }
+    void freeMemory(const skgpu::VulkanBackendMemory& memory) override
+    {
+        std::lock_guard lock(m_lock);
+        auto* allocation = reinterpret_cast<Allocation*>(memory);
+        // Final destruction also retires a persistent mapping, exactly once.
+        allocation->persistentlyMapped = false;
+        unmapLocked(*allocation);
+        if (allocation->block)
+            releaseRange(*allocation);
+        else {
+            m_dispatch.deviceFunction<PFN_vkFreeMemory>("vkFreeMemory")(m_dispatch.device, allocation->info.fMemory, nullptr);
+            m_allocatedBytes -= allocation->info.fSize;
+        }
+        m_usedBytes -= allocation->info.fSize;
+        delete allocation;
+    }
+    std::pair<uint64_t, uint64_t> totalAllocatedAndUsedMemory() const override
+    {
+        std::lock_guard lock(m_lock);
+        return { m_allocatedBytes, m_usedBytes };
+    }
+private:
+    static VkDeviceSize alignUp(VkDeviceSize value, VkDeviceSize alignment)
+    { return alignment > 1 ? (value + alignment - 1) / alignment * alignment : value; }
+    void unmapLocked(Allocation& allocation)
+    {
         // Ganesh's transfer buffers request a mapping that remains valid until
         // allocation destruction, including across staging-buffer reuse.
-        if (allocation.persistentlyMapped)
+        if (allocation.persistentlyMapped || allocation.block)
             return;
         if (allocation.mapped) {
             m_dispatch.deviceFunction<PFN_vkUnmapMemory>("vkUnmapMemory")(m_dispatch.device, allocation.info.fMemory);
             allocation.mapped = nullptr;
         }
     }
-    void freeMemory(const skgpu::VulkanBackendMemory& memory) override
+    void releaseBlock(Block& block)
     {
-        auto* allocation = reinterpret_cast<Allocation*>(memory);
-        // Final destruction also retires a persistent mapping, exactly once.
-        allocation->persistentlyMapped = false;
-        unmapMemory(memory);
-        m_dispatch.deviceFunction<PFN_vkFreeMemory>("vkFreeMemory")(m_dispatch.device, allocation->info.fMemory, nullptr);
-        m_bytes -= allocation->info.fSize;
-        delete allocation;
+        if (block.mapped)
+            m_dispatch.deviceFunction<PFN_vkUnmapMemory>("vkUnmapMemory")(m_dispatch.device, block.memory);
+        m_dispatch.deviceFunction<PFN_vkFreeMemory>("vkFreeMemory")(m_dispatch.device, block.memory, nullptr);
+        m_allocatedBytes -= blockSize;
     }
-    std::pair<uint64_t, uint64_t> totalAllocatedAndUsedMemory() const override { return { m_bytes, m_bytes }; }
-private:
-    VkResult allocate(VkMemoryRequirements requirements, VkMemoryPropertyFlags required, uint32_t flags, skgpu::VulkanBackendMemory* memory)
+    static bool takeRange(Block& block, VkDeviceSize size, VkDeviceSize alignment, VkDeviceSize& offset)
+    {
+        for (auto it = block.free.begin(); it != block.free.end(); ++it) {
+            auto start = it->first;
+            auto end = start + it->second;
+            auto aligned = alignUp(start, alignment);
+            if (aligned + size > end)
+                continue;
+            block.free.erase(it);
+            if (aligned > start)
+                block.free.emplace(start, aligned - start);
+            if (aligned + size < end)
+                block.free.emplace(aligned + size, end - aligned - size);
+            block.used += size;
+            offset = aligned;
+            return true;
+        }
+        return false;
+    }
+    void releaseRange(Allocation& allocation)
+    {
+        auto& block = *allocation.block;
+        auto start = allocation.info.fOffset;
+        auto end = start + allocation.info.fSize;
+        auto next = block.free.lower_bound(start);
+        if (next != block.free.end() && next->first == end) {
+            end += next->second;
+            next = block.free.erase(next);
+        }
+        if (next != block.free.begin()) {
+            auto previous = std::prev(next);
+            if (previous->first + previous->second == start) {
+                start = previous->first;
+                block.free.erase(previous);
+            }
+        }
+        block.free.emplace(start, end - start);
+        block.used -= allocation.info.fSize;
+        if (block.used)
+            return;
+        // Keep one empty block per pool for the next frame's churn.
+        auto& pool = m_pools[allocation.type][allocation.kind];
+        unsigned empty = 0;
+        for (auto& candidate : pool)
+            empty += !candidate->used;
+        if (empty < 2)
+            return;
+        auto found = std::find_if(pool.begin(), pool.end(), [&](auto& candidate) { return candidate.get() == &block; });
+        releaseBlock(block);
+        pool.erase(found);
+    }
+    VkResult subAllocate(const VkMemoryRequirements& requirements, uint32_t type, Kind kind, Allocation& allocation)
+    {
+        auto& pool = m_pools[type][kind];
+        VkDeviceSize offset = 0;
+        for (auto& block : pool) {
+            if (takeRange(*block, requirements.size, requirements.alignment, offset)) {
+                allocation.block = block.get();
+                allocation.info.fMemory = block->memory;
+                allocation.info.fOffset = offset;
+                return VK_SUCCESS;
+            }
+        }
+        auto block = std::make_unique<Block>();
+        VkMemoryAllocateInfo info { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        info.allocationSize = blockSize;
+        info.memoryTypeIndex = type;
+        auto result = m_dispatch.deviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(m_dispatch.device, &info, nullptr, &block->memory);
+        if (result != VK_SUCCESS)
+            return result;
+        m_allocatedBytes += blockSize;
+        block->free.emplace(0, blockSize);
+        takeRange(*block, requirements.size, requirements.alignment, offset);
+        allocation.block = block.get();
+        allocation.info.fMemory = block->memory;
+        allocation.info.fOffset = offset;
+        pool.push_back(std::move(block));
+        return VK_SUCCESS;
+    }
+    VkResult allocate(VkMemoryRequirements requirements, VkMemoryPropertyFlags required, uint32_t flags, skgpu::VulkanBackendMemory* memory, Kind kind, bool dedicated)
     {
         *memory = 0;
         if (flags & kProtected_AllocationPropertyFlag) return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (flags & kDedicatedAllocation_AllocationPropertyFlag) dedicated = true;
+        std::unique_lock lock(m_lock);
         for (uint32_t type = 0; type < m_properties.memoryTypeCount; ++type) {
             auto properties = m_properties.memoryTypes[type].propertyFlags;
             if (!(requirements.memoryTypeBits & (1u << type)) || (properties & required) != required) continue;
             // Coherence is required whenever the chosen memory is host-visible.
             if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) continue;
-            VkMemoryAllocateInfo info { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-            info.allocationSize = requirements.size;
-            info.memoryTypeIndex = type;
+            bool mappable = properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
             auto allocation = std::make_unique<Allocation>();
             allocation->persistentlyMapped = flags & kPersistentlyMapped_AllocationPropertyFlag;
-            auto result = m_dispatch.deviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(m_dispatch.device, &info, nullptr, &allocation->info.fMemory);
-            if (result != VK_SUCCESS) return result;
+            allocation->type = type;
+            allocation->kind = kind;
+            auto result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            if (!dedicated && requirements.size <= subAllocationLimit && requirements.alignment <= blockSize)
+                result = subAllocate(requirements, type, kind, *allocation);
+            if (result != VK_SUCCESS) {
+                allocation->block = nullptr;
+                allocation->info.fOffset = 0;
+                VkMemoryAllocateInfo info { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                info.allocationSize = requirements.size;
+                info.memoryTypeIndex = type;
+                result = m_dispatch.deviceFunction<PFN_vkAllocateMemory>("vkAllocateMemory")(m_dispatch.device, &info, nullptr, &allocation->info.fMemory);
+                if (result != VK_SUCCESS) return result;
+                m_allocatedBytes += requirements.size;
+            }
             allocation->info.fSize = requirements.size;
-            if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) allocation->info.fFlags |= skgpu::VulkanAlloc::kMappable_Flag;
+            if (mappable) allocation->info.fFlags |= skgpu::VulkanAlloc::kMappable_Flag;
             auto* raw = allocation.release();
             *memory = reinterpret_cast<skgpu::VulkanBackendMemory>(raw);
             raw->info.fBackendMemory = *memory;
-            m_bytes += requirements.size;
+            m_usedBytes += requirements.size;
+            lock.unlock();
             if (raw->persistentlyMapped) {
                 void* pointer;
                 result = mapMemory(*memory, &pointer);
@@ -135,7 +299,10 @@ private:
     }
     Dispatch m_dispatch;
     VkPhysicalDeviceMemoryProperties m_properties { };
-    uint64_t m_bytes { };
+    mutable std::mutex m_lock;
+    std::array<std::array<std::vector<std::unique_ptr<Block>>, KindCount>, VK_MAX_MEMORY_TYPES> m_pools;
+    uint64_t m_allocatedBytes { };
+    uint64_t m_usedBytes { };
 };
 
 // Contexts remain thread confined. Only Vulkan device/queue lifetime is shared;
@@ -178,6 +345,7 @@ struct ScarletSkiaVulkan::State {
     {
         checkThread();
         if (!context || context->abandoned()) return;
+        context->performDeferredCleanup(std::chrono::milliseconds(500), GrPurgeResourceOptions::kScratchResourcesOnly);
         auto count = std::max(1u, shared->contextCount.load(std::memory_order_relaxed));
         auto limit = shared->cacheBudgetBytes / count;
         if (context->getResourceCacheLimit() != limit)
@@ -453,7 +621,7 @@ std::unique_ptr<ScarletSkiaVulkan::Surface> ScarletSkiaVulkan::createSurface(uin
     imageCreate.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     imageCreate.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (dispatch.deviceFunction<PFN_vkCreateImage>("vkCreateImage")(dispatch.device, &imageCreate, nullptr, &state->image) != VK_SUCCESS) return nullptr;
-    if (m_state->allocator->allocateImageMemory(state->image, 0, &state->memory) != VK_SUCCESS) return nullptr;
+    if (m_state->allocator->allocateDedicatedImageMemory(state->image, &state->memory) != VK_SUCCESS) return nullptr;
     GrVkImageInfo wrapped;
     m_state->allocator->getAllocInfo(state->memory, &wrapped.fAlloc);
     if (dispatch.deviceFunction<PFN_vkBindImageMemory>("vkBindImageMemory")(dispatch.device, state->image, wrapped.fAlloc.fMemory, wrapped.fAlloc.fOffset) != VK_SUCCESS) return nullptr;

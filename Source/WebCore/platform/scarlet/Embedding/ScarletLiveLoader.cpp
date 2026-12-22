@@ -354,7 +354,9 @@ public:
         auto load = found->second;
         auto page = m_pages.find(load->page);
         if (page != m_pages.end() && page->second->registration == load->registration) {
-            if (load->phase == Phase::AwaitingResponse)
+            // A body that is still arriving keeps its transport busy as well.
+            if (load->phase == Phase::AwaitingResponse
+                || (load->response && load->response->streaming && !load->streamFinished))
                 page->second->cancellations.push_back(load->id);
             if (load->resource->errorOccurred())
                 page->second->error = utf8(load->resource->resourceError().localizedDescription());
@@ -724,7 +726,10 @@ private:
             response.setMimeType(extractMIMETypeFromMediaType(contentType).convertToASCIILowercase());
             response.setTextEncodingName(extractCharsetFromMediaType(contentType).toString());
         }
-        if (data.streaming) {
+        // The host delivers decoded bytes, whereas Content-Length counts encoded
+        // ones: the length of an encoded entity is unknown until its end.
+        auto encoding = response.httpHeaderField(HTTPHeaderName::ContentEncoding);
+        if (data.streaming && (encoding.isEmpty() || equalLettersIgnoringASCIICase(encoding, "identity"_s))) {
             auto value = utf8(response.httpHeaderField(HTTPHeaderName::ContentLength));
             std::string_view length { value };
             while (!length.empty() && (length.front() == ' ' || length.front() == '\t'))
