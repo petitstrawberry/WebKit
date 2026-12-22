@@ -31,6 +31,7 @@
 #include "HTMLCollection.h"
 #include "HTMLVideoElement.h"
 #include "MediaPlayer.h"
+#include "MemoryCache.h"
 #include "MediaError.h"
 #include "TimeRanges.h"
 #include "HTMLNames.h"
@@ -550,6 +551,9 @@ int32_t paintCoordinated(ScarletWebView& view)
     if (!frameView || !document) return SWV_EMPTY;
     if (!view.loadState.needsPaint && !frameView->needsLayout() && !view.layerTree->needsComposition())
         return SWV_EMPTY;
+    // The damage stays recorded and is painted once the last scene is taken.
+    if (view.layerTree->isAwaitingCommit())
+        return SWV_EMPTY;
     document->updateLayoutIgnorePendingStylesheets();
     if (!frameView->renderView() || frameView->needsLayout() || !frameView->layoutContext().inPaintableState())
         return SWV_EMPTY;
@@ -757,6 +761,10 @@ extern "C" int32_t scarlet_webview_initialize(SWVBytes fontPath)
         return SWV_WRONG_THREAD;
     }
     initializeScarletLiveStrategies();
+    // The default of 8 MiB is less than one decoded full HD image, so a page
+    // with several images would decode them again and again while scrolling.
+    // These are the sizes of a primary browser on a small device.
+    MemoryCache::singleton().setCapacities(16 * MB, 32 * MB, 64 * MB);
     ProcessWarming::prewarmGlobally();
     {
         JSC::JSLockHolder locker(commonVM());
@@ -1230,6 +1238,13 @@ extern "C" int32_t scarlet_webview_tick(ScarletWebView* view)
 #endif
         WTF::RunLoop::cycle();
     }
+#if USE(COORDINATED_GRAPHICS)
+    // Backpressure: a page which repaints on every frame must not outrun the
+    // compositor. The embedder ticks again as soon as the scene is taken.
+    view->loadState.renderingUpdateDeferred = view->layerTree->isAwaitingCommit();
+    if (view->loadState.renderingUpdateDeferred)
+        return SWV_OK;
+#endif
     // This runs real animation frame callbacks, timelines, resize/scroll
     // events, observers and rendering steps; the host never executes JS.
     RefPtr frameView = view->frame->view();
@@ -1273,6 +1288,63 @@ extern "C" int32_t scarlet_webview_tick(ScarletWebView* view)
     }
     if (performedRenderingUpdate)
         view->page->didUpdateRendering();
+#endif
+    return SWV_OK;
+}
+
+extern "C" int32_t scarlet_webview_set_wake_callback(void (*callback)(void*), void* context)
+{
+    auto status = ownerStatus();
+    if (status != SWV_OK)
+        return status;
+    if (!callback) {
+        WTF::RunLoop::setWakeUpCallback(nullptr);
+        return SWV_OK;
+    }
+    WTF::RunLoop::setWakeUpCallback([callback, context] {
+        callback(context);
+    });
+    return SWV_OK;
+}
+
+extern "C" int32_t scarlet_webview_pump(ScarletWebView* view)
+{
+    auto status = viewStatus(view);
+    if (status != SWV_OK)
+        return status;
+    WTF::RunLoop::cycle();
+    return SWV_OK;
+}
+
+extern "C" int32_t scarlet_webview_next_timer(ScarletWebView* view, uint64_t* out)
+{
+    auto status = viewStatus(view);
+    if (status != SWV_OK)
+        return status;
+    if (!out)
+        return SWV_INVALID_ARGUMENT;
+    *out = UINT64_MAX;
+    auto& heap = threadGlobalDataSingleton().threadTimers().timerHeap();
+    if (!heap.isEmpty()) {
+        auto delay = heap.first()->time - MonotonicTime::now();
+        *out = delay > Seconds { 0 } ? static_cast<uint64_t>(delay.microseconds()) : 0;
+    }
+    return SWV_OK;
+}
+
+extern "C" int32_t scarlet_webview_rendering_update_ready(ScarletWebView* view, uint32_t* out)
+{
+    if (out)
+        *out = 0;
+    auto status = viewStatus(view);
+    if (status != SWV_OK)
+        return status;
+    if (!out)
+        return SWV_INVALID_ARGUMENT;
+#if USE(COORDINATED_GRAPHICS)
+    *out = (view->loadState.needsRenderingUpdate || view->loadState.renderingUpdateDeferred) && !view->layerTree->isAwaitingCommit();
+#else
+    *out = view->loadState.needsRenderingUpdate;
 #endif
     return SWV_OK;
 }
@@ -1372,6 +1444,18 @@ extern "C" int32_t scarlet_webview_output_release(SWVCompositorOutput* output, u
     if (!output || !generation) return SWV_INVALID_ARGUMENT;
 #if USE(COORDINATED_GRAPHICS)
     return output->output->release(generation) ? SWV_STALE_REQUEST : SWV_OK;
+#else
+    return SWV_UNSUPPORTED;
+#endif
+}
+extern "C" int32_t scarlet_webview_output_set_ready_callback(SWVCompositorOutput* output, void (*callback)(void*), void* context)
+{
+    if (!output) return SWV_INVALID_ARGUMENT;
+#if USE(COORDINATED_GRAPHICS)
+    std::function<void()> ready;
+    if (callback) ready = [callback, context] { callback(context); };
+    output->output->setReadyCallback(WTF::move(ready));
+    return SWV_OK;
 #else
     return SWV_UNSUPPORTED;
 #endif

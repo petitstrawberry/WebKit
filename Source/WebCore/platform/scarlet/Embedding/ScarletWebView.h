@@ -134,6 +134,10 @@ int32_t scarlet_webview_output_acquire(SWVCompositorOutput*, SWVGpuFrame*, uint6
  * Query a leased generation on any thread; first/resize/navigation output is full. */
 int32_t scarlet_webview_output_damage(SWVCompositorOutput*, uint64_t generation, uint32_t rect[4]);
 int32_t scarlet_webview_output_release(SWVCompositorOutput*, uint64_t generation);
+/* Called on the compositor thread when a new frame can be acquired. It must not
+ * block or enter the engine. Null removes it; once this returns, no earlier
+ * callback is running and its context may be freed. */
+int32_t scarlet_webview_output_set_ready_callback(SWVCompositorOutput*, void (*callback)(void*), void* context);
 // Owner-only: tag subsequent scene commits for navigation filtering.
 int32_t scarlet_webview_set_output_epoch(ScarletWebView*, uint64_t epoch);
 int32_t scarlet_webview_commit(ScarletWebView*);
@@ -152,6 +156,22 @@ int32_t scarlet_webview_release_gpu_frame(ScarletWebView*, uint64_t generation);
  * Browser presentation never calls this. The returned pixels are view-owned. */
 int32_t scarlet_webview_gpu_frame_readback(ScarletWebView*, uint64_t generation, SWVPixels*);
 int32_t scarlet_webview_state(ScarletWebView*, SWVState*);
+/* Owner thread, process-wide. The callback runs on any thread, with run-loop
+ * locks held, whenever the owner's run loop receives work (a cross-thread
+ * dispatch or a re-armed timer). It may only signal the embedder; it must not
+ * call back into this API. NULL removes it; once this returns, no earlier
+ * callback is running and its context may be freed. */
+int32_t scarlet_webview_set_wake_callback(void (*callback)(void*), void* context);
+/* Owner thread: run due timers, cross-thread dispatches and their callbacks
+ * without a rendering update, so asynchronous work is not paced by frames. */
+int32_t scarlet_webview_pump(ScarletWebView*);
+/* Owner thread: microseconds until the next WebCore timer is due (0 when
+ * overdue), or UINT64_MAX when none is armed. */
+int32_t scarlet_webview_next_timer(ScarletWebView*, uint64_t* out_micros);
+/* Owner thread: nonzero when a rendering update is due and the compositor has
+ * taken the previous scene. Tick now instead of at the next poll: WebCore paces
+ * updates itself, and a tick holds one back while the compositor is behind. */
+int32_t scarlet_webview_rendering_update_ready(ScarletWebView*, uint32_t* out);
 int32_t scarlet_webview_mouse(ScarletWebView*, const SWVMouseEvent*, uint32_t* handled);
 int32_t scarlet_webview_wheel(ScarletWebView*, const SWVWheelEvent*, uint32_t* handled);
 /* Any-thread wheel dispatch, CSS coordinates. Rejected epochs/viewports fall back

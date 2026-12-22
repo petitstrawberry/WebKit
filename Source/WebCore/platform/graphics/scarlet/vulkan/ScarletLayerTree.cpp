@@ -19,11 +19,19 @@
 #include <skia/core/SkSurface.h>
 #include <skia/gpu/ganesh/GrDirectContext.h>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <unistd.h>
+#include <wtf/Deque.h>
 #include <wtf/MainThread.h>
 #include <wtf/text/WTFString.h>
 namespace WebCore {
 using namespace WTF::StringLiterals;
+static constexpr Seconds frameInterval { 1.0 / 60 };
+static constexpr Seconds completionPollInterval { 0.001 };
+// A second frame keeps the GPU busy while the first one's completion travels
+// back. More would only add latency.
+static constexpr unsigned maximumFramesInFlight = 2;
 ScarletLayerTree::Output::~Output()
 {
     for (auto& slot : slots)
@@ -33,6 +41,11 @@ void ScarletLayerTree::Output::notify()
 {
     std::lock_guard lock(mutex);
     if (live && wake) wake();
+}
+void ScarletLayerTree::Output::setReadyCallback(std::function<void()>&& callback)
+{
+    std::lock_guard lock(readyMutex);
+    ready = WTF::move(callback);
 }
 int ScarletLayerTree::Output::acquire(Frame& out)
 {
@@ -111,6 +124,41 @@ ScarletLayerTree::Output::Statistics ScarletLayerTree::Output::statistics() cons
     std::lock_guard lock(mutex);
     return counters;
 }
+// Where a frame's latency goes between the owner's flush and its completed
+// image. Every stage is wall time, so waiting for another thread is visible.
+struct ScarletLayerTree::Profile {
+    enum Stage : unsigned { TilePainting, WaitForCompositor, Commit, Paint, Submit, Gpu, StageCount };
+    static constexpr std::array<const char*, StageCount> names { "tiles", "wait", "commit", "paint", "submit", "gpu" };
+    static bool isEnabled()
+    {
+        static const bool enabled = [] {
+            const char* value = std::getenv("SCARLET_WEBVIEW_PROFILE");
+            return value && *value && *value != '0';
+        }();
+        return enabled;
+    }
+    void add(Stage stage, Seconds duration)
+    {
+        auto value = std::max(duration, 0_s);
+        total[stage] += value;
+        worst[stage] = std::max(worst[stage], value);
+        ++count[stage];
+    }
+    void report(MonotonicTime now)
+    {
+        if (now - started < 1_s) return;
+        std::array<char, 512> line;
+        int used = std::snprintf(line.data(), line.size(), "SCARLET_COMPOSITOR_PROFILE period_us=%lld", static_cast<long long>((now - started).microseconds()));
+        for (unsigned i = 0; i < StageCount && used > 0 && static_cast<size_t>(used) < line.size(); ++i)
+            used += std::snprintf(line.data() + used, line.size() - used, " %s=%u/%lld/%lld", names[i], count[i], static_cast<long long>(total[i].microseconds()), static_cast<long long>(worst[i].microseconds()));
+        std::fprintf(stderr, "%s\n", line.data());
+        *this = { };
+        started = now;
+    }
+    std::array<Seconds, StageCount> total { }, worst { };
+    std::array<unsigned, StageCount> count { };
+    MonotonicTime started;
+};
 struct ScarletLayerTree::Scene {
     Ref<SkiaCompositingLayer> root { SkiaCompositingLayer::create() };
     Vector<Ref<CoordinatedPlatformLayer>> layers;
@@ -119,15 +167,29 @@ struct ScarletLayerTree::Scene {
         std::optional<Damage> damage;
         IntSize size;
     };
+    // A submitted frame. It keeps the identity of the scene it shows, which
+    // may be replaced before the GPU has finished.
+    struct Frame {
+        std::unique_ptr<ScarletSkiaVulkan::Submission> submission;
+        Vector<Function<void(MonotonicTime)>> callbacks;
+        IntRect presentationDamage;
+        MonotonicTime submittedAt;
+        double scale { 1 };
+        uint64_t epoch { 0 }, paintedPixels { 0 };
+        unsigned slot { 0 };
+        bool obsolete { false };
+    };
     std::array<Slot, Output::slotCount> slots;
-    std::unique_ptr<ScarletSkiaVulkan::Submission> submission;
-    Vector<Function<void(MonotonicTime)>> callbacks;
+    Deque<Frame> framesInFlight; // In submission order.
+    // Collecting damage consumes it. This is what was collected while no slot
+    // was free, and which no submitted frame shows yet.
+    std::optional<Damage> unsubmittedDamage;
     IntSize size;
     double scale { 1 };
-    uint64_t epoch { 0 }, imageIdentifier { 0 }, paintedPixels { 0 };
-    unsigned pendingSlot { 0 };
-    IntRect presentationDamage;
-    bool animations { false }, hasPublished { false };
+    uint64_t epoch { 0 }, imageIdentifier { 0 };
+    // Whether a frame of this size, scale and epoch was submitted, so later
+    // ones only need to redraw and present what changed.
+    bool animations { false }, hasSubmitted { false };
 };
 std::unique_ptr<ScarletLayerTree> ScarletLayerTree::create(Function<void()>&& schedule)
 {
@@ -148,6 +210,10 @@ ScarletLayerTree::ScarletLayerTree(Function<void()>&& schedule)
         proxy = display.skiaGrContext()->threadSafeProxy();
         m_maxTextureSize = display.skiaGrContext()->maxTextureSize();
         m_scene = std::make_unique<Scene>();
+        if (Profile::isEnabled()) {
+            m_profile = std::make_unique<Profile>();
+            m_profile->started = MonotonicTime::now();
+        }
         m_scene->root->setAnchorPoint({ 0, 0, 0 });
         m_scene->root->setMasksToBounds(true);
         m_scene->root->setDamagePropagationEnabled(true);
@@ -161,8 +227,12 @@ ScarletLayerTree::ScarletLayerTree(Function<void()>&& schedule)
                 std::lock_guard lock(output->mutex);
                 if (output->live) {
                     m_wakeQueued = false;
-                    if (!m_detached && !m_timer.isActive())
-                        m_timer.startOneShot(0_s);
+                    if (m_detached) return;
+                    // A display tick that keeps scrolling alive may be a whole
+                    // interval away. New work only waits for its frame boundary.
+                    auto delay = std::max(m_nextFrame - MonotonicTime::now(), 0_s);
+                    if (!m_timer.isActive() || m_timer.secondsUntilFire() > delay)
+                        m_timer.startOneShot(delay);
                 }
             }
         });
@@ -221,10 +291,23 @@ void ScarletLayerTree::setViewport(const IntSize& size, float scale, const IntSi
     assertIsOwner();
     RELEASE_ASSERT(std::isfinite(scale) && scale > 0 && !size.isEmpty());
     if (m_cssViewport == size && m_deviceScale == scale && m_deviceViewport == deviceSize) return;
-    std::lock_guard lock(m_commitMutex);
-    m_cssViewport = size;
-    m_deviceViewport = deviceSize;
-    m_deviceScale = scale;
+    {
+        std::lock_guard lock(m_commitMutex);
+        m_cssViewport = size;
+        m_deviceViewport = deviceSize;
+        m_deviceScale = scale;
+        // A scene that was laid out for the previous size must not be shown at the
+        // new one, nor hold back the owner's next update, which replaces it.
+        m_commitPending = false;
+        m_pendingLayers.clear();
+        m_pendingRoots.clear();
+    }
+    // Neither may the retained scene, which animations and scrolling keep
+    // composing. Without a size it rests until the next commit provides one.
+    m_workQueue->dispatchSync([this] {
+        if (m_scene) m_scene->size = { };
+    });
+    discardOutput();
     notifyCompositionRequired();
 }
 void ScarletLayerTree::setOutputEpoch(uint64_t epoch)
@@ -244,9 +327,9 @@ void ScarletLayerTree::discardOutput()
     assertIsOwner();
     m_workQueue->dispatchSync([this] {
         if (!m_scene) return;
-        m_scene->submission = nullptr;
-        m_scene->callbacks.clear();
-        m_scene->hasPublished = false;
+        m_scene->framesInFlight.clear();
+        m_scene->hasSubmitted = false;
+        m_scene->unsubmittedDamage.reset();
         for (auto& slot : m_scene->slots) slot.damage.reset();
         std::lock_guard lock(m_output->mutex);
         m_output->pending = false;
@@ -294,6 +377,17 @@ bool ScarletLayerTree::hasPendingComposition() const
     std::lock_guard lock(m_commitMutex);
     return m_commitPending;
 }
+bool ScarletLayerTree::isAwaitingCommit() const
+{
+    if (m_detached) return false;
+    {
+        // A failed output never commits again; its error must still surface.
+        std::lock_guard lock(m_output->mutex);
+        if (m_output->failed) return false;
+    }
+    std::lock_guard lock(m_commitMutex);
+    return m_commitPending;
+}
 void ScarletLayerTree::notifyCompositionRequired()
 {
     if (m_detached) return;
@@ -317,8 +411,15 @@ void ScarletLayerTree::willPaintTile() { assertIsOwner(); ++m_pendingTiles; }
 void ScarletLayerTree::didPaintTile()
 {
     Locker locker { m_paintingLock };
+    finishPaintingTile();
+}
+void ScarletLayerTree::finishPaintingTile()
+{
     RELEASE_ASSERT(m_pendingTiles);
-    m_pendingTiles.fetch_sub(1, std::memory_order_release);
+    // Only the last tile can unblock a commit. Waking the compositor for the
+    // others would walk the retained scene again just to find it unchanged.
+    if (m_pendingTiles.fetch_sub(1, std::memory_order_release) != 1) return;
+    if (Profile::isEnabled()) m_tilesPaintedAt = MonotonicTime::now().secondsSinceEpoch().value();
     m_compositionRequired = true;
     m_output->notify();
     m_paintingCondition.notifyAll();
@@ -328,11 +429,7 @@ void ScarletLayerTree::didPaintTile(const IntRect& rect)
     Locker locker { m_paintingLock };
     ++m_tilePaintStatistics.paints;
     if (!rect.isEmpty()) m_tilePaintStatistics.pixels += static_cast<uint64_t>(rect.width()) * rect.height();
-    RELEASE_ASSERT(m_pendingTiles);
-    m_pendingTiles.fetch_sub(1, std::memory_order_release);
-    m_compositionRequired = true;
-    m_output->notify();
-    m_paintingCondition.notifyAll();
+    finishPaintingTile();
 }
 ScarletLayerTree::TilePaintStatistics ScarletLayerTree::tilePaintStatistics() const
 {
@@ -372,6 +469,7 @@ bool ScarletLayerTree::flush(LocalFrameView& frameView)
         m_pendingLayers = WTF::move(layers);
         m_pendingRoots = WTF::move(roots);
         m_commitPending = true;
+        if (Profile::isEnabled()) m_flushedAt = MonotonicTime::now();
     }
     m_compositionRequired = true;
     m_ownerCommitRequired = false;
@@ -395,9 +493,11 @@ bool ScarletLayerTree::commit()
 {
     // A tile worker publishes complete recordings atomically. While it paints,
     // retain the previous scene and continue video/animation-only composition.
+    // The owner starts no further recording until this one has been taken.
     if (m_pendingTiles.load(std::memory_order_acquire)) return false;
     Vector<Ref<CoordinatedPlatformLayer>> layers, roots, removed;
     IntSize cssViewport, deviceViewport;
+    MonotonicTime profileStart;
     float deviceScale;
     uint64_t epoch;
     {
@@ -412,6 +512,12 @@ bool ScarletLayerTree::commit()
         deviceScale = m_deviceScale;
         epoch = m_epoch;
         m_commitPending = false;
+        if (m_profile) {
+            profileStart = MonotonicTime::now();
+            auto painted = std::max(m_flushedAt, MonotonicTime::fromRawSeconds(m_tilesPaintedAt.load()));
+            m_profile->add(Profile::TilePainting, painted - m_flushedAt);
+            m_profile->add(Profile::WaitForCompositor, profileStart - painted);
+        }
     }
     // Do not hold the owner handoff lock while replaying DDL or uploading GPU
     // tiles. WebCore can start recording its next update concurrently.
@@ -432,7 +538,9 @@ bool ScarletLayerTree::commit()
     scene.root->setTransform(transform);
     IntSize size = deviceViewport;
     if (scene.size != size || scene.scale != deviceScale || scene.epoch != epoch) {
-        scene.hasPublished = false;
+        scene.hasSubmitted = false;
+        scene.unsubmittedDamage.reset();
+        for (auto& frame : scene.framesInFlight) frame.obsolete = true;
         for (auto& slot : scene.slots) slot.damage.reset();
         std::lock_guard outputLock(m_output->mutex);
         for (auto& slot : m_output->slots) slot.ready = false;
@@ -441,64 +549,89 @@ bool ScarletLayerTree::commit()
     scene.size = size;
     scene.scale = deviceScale;
     scene.epoch = epoch;
-    if (m_scrollingTree)
-        m_ownerRunLoop.dispatch([tree = Ref { *m_scrollingTree }] { tree->didCompletePlatformRenderingUpdate(); });
+    // Also wakes the owner, which may be holding back its next update.
+    m_ownerRunLoop.dispatch([tree = m_scrollingTree] {
+        if (tree) tree->didCompletePlatformRenderingUpdate();
+    });
+    if (m_profile) m_profile->add(Profile::Commit, MonotonicTime::now() - profileStart);
+    return true;
+}
+bool ScarletLayerTree::completeFrames(ScarletSkiaVulkan& device)
+{
+    auto& frames = m_scene->framesInFlight;
+    while (!frames.isEmpty()) {
+        auto status = device.submissionStatus(*frames.first().submission);
+        if (status == ScarletSkiaVulkan::SubmissionStatus::Pending) return true;
+        auto frame = frames.takeFirst();
+        if (status == ScarletSkiaVulkan::SubmissionStatus::Failed) {
+            std::lock_guard lock(m_output->mutex);
+            m_output->failed = true;
+            return false;
+        }
+        auto time = MonotonicTime::now();
+        if (m_profile) {
+            m_profile->add(Profile::Gpu, time - frame.submittedAt);
+            m_profile->report(time);
+        }
+        {
+            std::lock_guard lock(m_output->mutex);
+            auto& slot = m_output->slots[frame.slot];
+            slot.reserved = false;
+            // An obsolete frame shows a previous size, scale or navigation.
+            if (!frame.obsolete) {
+                // Only the latest unleased completion is retained.
+                for (auto& other : m_output->slots) other.ready = false;
+                slot.frame.generation = ++m_output->nextGeneration;
+                slot.frame.epoch = frame.epoch;
+                slot.frame.scale = frame.scale;
+                slot.ready = true;
+                m_output->unacquiredDamage.unite(frame.presentationDamage);
+            }
+            m_output->pending = !frames.isEmpty();
+            ++m_output->counters.paints;
+            m_output->counters.pixels += frame.paintedPixels;
+        }
+        {
+            std::lock_guard lock(m_output->readyMutex);
+            if (!frame.obsolete && m_output->ready) m_output->ready();
+        }
+        for (auto& callback : frame.callbacks) callback(time);
+    }
     return true;
 }
 void ScarletLayerTree::render()
 {
     RELEASE_ASSERT(!isMainThread());
     if (m_detached || !m_scene) return;
-    auto& scene = *m_scene;
     if (m_scrollingTree) {
         m_scrollingTree->displayDidRefresh(m_scrollingTree->displayID());
         // WebKit needs display ticks even with no page damage: the owner may
         // be executing script while the scrolling thread advances its layers.
         if (m_scrollingTree->hasRecentActivity())
-            m_timer.startOneShot(Seconds { 1.0 / 60 });
+            m_timer.startOneShot(frameInterval);
     }
     auto device = PlatformDisplay::sharedDisplay().skiaVulkanContext();
-    if (!device) return;
-    if (scene.submission) {
-        auto status = device->submissionStatus(*scene.submission);
-        if (status == ScarletSkiaVulkan::SubmissionStatus::Pending) { m_timer.startOneShot(Seconds::fromMilliseconds(1)); return; }
-        scene.submission = nullptr;
-        if (status == ScarletSkiaVulkan::SubmissionStatus::Failed) {
-            std::lock_guard lock(m_output->mutex);
-            m_output->failed = true;
-            return;
-        }
-        scene.hasPublished = true;
-        auto time = MonotonicTime::now();
-        auto& target = scene.slots[scene.pendingSlot];
-        target.damage.emplace(scene.size);
-        {
-            std::lock_guard lock(m_output->mutex);
-            auto& slot = m_output->slots[scene.pendingSlot];
-            // Only the latest unleased completion is retained.
-            for (auto& other : m_output->slots) other.ready = false;
-            slot.frame.generation = ++m_output->nextGeneration;
-            slot.frame.epoch = scene.epoch;
-            slot.frame.scale = scene.scale;
-            m_output->unacquiredDamage.unite(scene.presentationDamage);
-            slot.reserved = false;
-            slot.ready = true;
-            m_output->pending = false;
-            ++m_output->counters.paints;
-            m_output->counters.pixels += scene.paintedPixels;
-        }
-        auto callbacks = std::exchange(scene.callbacks, { });
-        for (auto& callback : callbacks) callback(time);
+    if (!device || !completeFrames(*device)) return;
+    if (m_scene->framesInFlight.size() < maximumFramesInFlight)
+        renderFrame(*device);
+    // Nothing else reports a finished submission to this thread.
+    if (!m_scene->framesInFlight.isEmpty() && (!m_timer.isActive() || m_timer.secondsUntilFire() > completionPollInterval))
+        m_timer.startOneShot(completionPollInterval);
+}
+void ScarletLayerTree::renderFrame(ScarletSkiaVulkan& device)
+{
+    auto& scene = *m_scene;
+    // Take the owner's scene at the frame boundary, together with the newest
+    // scroll and animation state. This also paces the owner's next update.
+    auto now = MonotonicTime::now();
+    if (now < m_nextFrame) {
+        if (m_compositionRequired || scene.animations)
+            m_timer.startOneShot(m_nextFrame - now);
+        return;
     }
     bool required = m_compositionRequired.exchange(false);
     required |= commit();
     if ((!required && !scene.animations) || scene.size.isEmpty()) return;
-    auto now = MonotonicTime::now();
-    if (now < m_nextFrame) {
-        m_compositionRequired = true;
-        m_timer.startOneShot(m_nextFrame - now);
-        return;
-    }
     OptionSet<CompositionReason> reasons { CompositionReason::VideoFrame, CompositionReason::Animation, CompositionReason::AsyncScrolling };
     flushScrollPositions(scene.layers, reasons);
     for (const auto& layer : scene.layers) layer->flushCompositingState(reasons);
@@ -518,21 +651,22 @@ void ScarletLayerTree::render()
     if (index == Output::slotCount) {
         // All images may be held by consumers. Inspect the scene without a
         // render target; never wait for a lease just to discover a no-op.
-        Damage delta { scene.size };
+        auto delta = scene.unsubmittedDamage.value_or(Damage { scene.size });
         scene.animations = scene.root->collectDamage(scene.size, delta);
-        if (!delta.isEmpty() || !scene.hasPublished) {
+        if (!delta.isEmpty() || !scene.hasSubmitted) {
             for (auto& slot : scene.slots)
                 if (slot.damage) slot.damage->add(delta);
+            scene.unsubmittedDamage = WTF::move(delta);
             m_compositionRequired = true;
         } else {
             std::lock_guard lock(m_output->mutex);
-            m_output->pending = false;
+            m_output->pending = !scene.framesInFlight.isEmpty();
         }
         return;
     }
     auto& target = scene.slots[index];
     if (!target.surface || target.size != scene.size) {
-        target.surface = device->createSurface(scene.size.width(), scene.size.height());
+        target.surface = device.createSurface(scene.size.width(), scene.size.height());
         target.size = scene.size;
         target.damage.reset();
         if (!target.surface) {
@@ -547,43 +681,59 @@ void ScarletLayerTree::render()
         frame = { handle, static_cast<uint32_t>(scene.size.width()), static_cast<uint32_t>(scene.size.height()), 0, ++scene.imageIdentifier, scene.epoch, scene.scale };
     }
     auto prior = target.damage;
-    std::optional<Damage> delta { std::in_place, scene.size };
-    scene.animations = scene.root->paint(*target.surface->skSurface().getCanvas(), delta, prior, SK_ColorWHITE, &scene.callbacks, scene.hasPublished);
+    auto paintStart = m_profile ? MonotonicTime::now() : MonotonicTime { };
+    Scene::Frame frame;
+    std::optional<Damage> delta { scene.unsubmittedDamage.value_or(Damage { scene.size }) };
+    scene.animations = scene.root->paint(*target.surface->skSurface().getCanvas(), delta, prior, SK_ColorWHITE, &frame.callbacks, scene.hasSubmitted);
     for (auto& slot : scene.slots) {
         if (!delta) slot.damage.reset();
         else if (slot.damage) slot.damage->add(*delta);
     }
-    if (scene.hasPublished && delta && delta->isEmpty()) {
-        scene.callbacks.clear();
+    if (scene.hasSubmitted && delta && delta->isEmpty()) {
         std::lock_guard lock(m_output->mutex);
         m_output->slots[index].reserved = false;
-        m_output->pending = false;
-        if (scene.animations) m_timer.startOneShot(Seconds { 1.0 / 60 });
+        m_output->pending = !scene.framesInFlight.isEmpty();
+        if (scene.animations) m_timer.startOneShot(frameInterval);
         return;
     }
     Damage damage { scene.size, Damage::Mode::Full };
     if (prior && delta) { damage = *prior; damage.add(*delta); }
-    scene.paintedPixels = 0;
     for (auto rect : damage.rectsForPainting()) {
         rect.intersect(IntRect { IntPoint { }, scene.size });
-        scene.paintedPixels += static_cast<uint64_t>(rect.width()) * rect.height();
+        frame.paintedPixels += static_cast<uint64_t>(rect.width()) * rect.height();
     }
-    scene.presentationDamage = { IntPoint { }, scene.size };
-    if (scene.hasPublished && delta) {
-        scene.presentationDamage = { };
+    frame.presentationDamage = { IntPoint { }, scene.size };
+    if (scene.hasSubmitted && delta) {
+        frame.presentationDamage = { };
         for (auto rect : delta->rectsForPainting()) {
             rect.intersect(IntRect { IntPoint { }, scene.size });
-            scene.presentationDamage.unite(rect);
+            frame.presentationDamage.unite(rect);
         }
     }
-    scene.pendingSlot = index;
-    m_nextFrame = MonotonicTime::now() + Seconds { 1.0 / 60 };
-    scene.submission = device->submitAsync(*target.surface);
-    m_timer.startOneShot(Seconds::fromMilliseconds(1));
-    if (!scene.submission) {
+    frame.slot = index;
+    frame.scale = scene.scale;
+    frame.epoch = scene.epoch;
+    // Keep the cadence of the previous boundary: timer latency must not
+    // stretch every interval. A missed boundary starts a new cadence.
+    m_nextFrame += frameInterval;
+    if (m_nextFrame <= now) m_nextFrame = now + frameInterval;
+    auto submitStart = m_profile ? MonotonicTime::now() : MonotonicTime { };
+    frame.submission = device.submitAsync(*target.surface);
+    if (!frame.submission) {
         std::lock_guard lock(m_output->mutex);
         m_output->failed = true;
+        return;
     }
+    if (m_profile) {
+        frame.submittedAt = MonotonicTime::now();
+        m_profile->add(Profile::Paint, submitStart - paintStart);
+        m_profile->add(Profile::Submit, frame.submittedAt - submitStart);
+    }
+    // Later frames record what they change on top of this one.
+    target.damage.emplace(scene.size);
+    scene.unsubmittedDamage.reset();
+    scene.hasSubmitted = true;
+    scene.framesInFlight.append(WTF::move(frame));
 }
 int ScarletLayerTree::readback(uint64_t generation, Vector<uint8_t>& bytes, uint32_t& width, uint32_t& height)
 {
@@ -615,8 +765,7 @@ void ScarletLayerTree::detach()
         m_timer.stop();
         m_scrollingTree = nullptr;
         if (m_scene) {
-            m_scene->submission = nullptr;
-            m_scene->callbacks.clear();
+            m_scene->framesInFlight.clear();
             m_scene->root->setChildren({ });
             for (const auto& layer : m_scene->layers) layer->invalidateTarget();
             for (const auto& layer : m_removedLayers) layer->invalidateTarget();

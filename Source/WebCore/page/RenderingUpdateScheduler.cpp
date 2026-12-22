@@ -88,7 +88,13 @@ void RenderingUpdateScheduler::scheduleRenderingUpdate()
 
     if (!scheduleAnimation()) {
         LOG_WITH_STREAM(DisplayLink, stream << "RenderingUpdateScheduler::scheduleRenderingUpdate for interval " << protect(m_page)->preferredRenderingUpdateInterval() << " falling back to timer");
+#if PLATFORM(SCARLET)
+        // The full-speed interval is nominally 15ms. Updates beyond the
+        // compositor's 60Hz would only be thrown away.
+        startTimer(delayUntilNextDeadline(std::max(protect(m_page)->preferredRenderingUpdateInterval(), Seconds { 1.0 / 60 })));
+#else
         startTimer(protect(m_page)->preferredRenderingUpdateInterval());
+#endif
     }
     
     protect(m_page)->didScheduleRenderingUpdate();
@@ -107,6 +113,19 @@ void RenderingUpdateScheduler::startTimer(Seconds delay)
     m_refreshTimer = makeUnique<Timer>(*this, &RenderingUpdateScheduler::displayRefreshFired);
     m_refreshTimer->startOneShot(delay);
 }
+
+#if PLATFORM(SCARLET)
+Seconds RenderingUpdateScheduler::delayUntilNextDeadline(Seconds interval)
+{
+    // There is no display link here, and an animation frame asks for its
+    // successor while the current update still runs. A whole interval from
+    // that request would always overshoot the next frame, so deadlines follow
+    // each other instead. After an idle period the first update runs at once.
+    auto now = MonotonicTime::now();
+    m_deadline = std::max(m_deadline + interval, now);
+    return m_deadline - now;
+}
+#endif
 
 void RenderingUpdateScheduler::clearScheduled()
 {

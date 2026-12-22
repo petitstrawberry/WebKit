@@ -47,6 +47,7 @@ struct ScarletFrameLoadState {
 #endif
     bool needsPaint { true };
     bool needsRenderingUpdate { true };
+    bool renderingUpdateDeferred { false };
     bool fullPaint { true };
     IntRect dirtyRect;
     FloatRect viewport;
